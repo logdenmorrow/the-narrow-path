@@ -5,19 +5,6 @@ import { createAdminClient } from "@/lib/supabase/admin";
 
 type ReminderType = "morning_scripture" | "night_prayer";
 
-type ReminderSlotRow = {
-  id: string;
-  user_id: string;
-  reminder_type: ReminderType;
-  local_time: string | null;
-  timezone: string | null;
-};
-
-type LocalDateTimeParts = {
-  date: string;
-  minutes: number;
-};
-
 type DueReminder = {
   reminder_slot_id: string;
   reminder_type: ReminderType;
@@ -37,6 +24,7 @@ type ReminderSendSummary = DueReminder & {
 
 const DEFAULT_LOOKBACK_MINUTES = 90;
 const MAX_LOOKBACK_MINUTES = 90;
+const DUE_REMINDER_PAGE_SIZE = 500;
 const REMINDER_TITLE = "The Narrow Path";
 const REMINDER_URL = "/app";
 const REMINDER_BODY_BY_TYPE: Record<ReminderType, string> = {
@@ -52,105 +40,6 @@ function getLookbackMinutes(value: string | null) {
   }
 
   return Math.min(Math.floor(parsed), MAX_LOOKBACK_MINUTES);
-}
-
-function parseLocalTimeMinutes(value: string | null) {
-  const match = /^(\d{2}):(\d{2})/.exec(value ?? "");
-
-  if (!match) {
-    return null;
-  }
-
-  const hour = Number(match[1]);
-  const minute = Number(match[2]);
-
-  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
-    return null;
-  }
-
-  return hour * 60 + minute;
-}
-
-function getLocalDateTimeParts(date: Date, timezone: string): LocalDateTimeParts | null {
-  try {
-    const formatter = new Intl.DateTimeFormat("en-US", {
-      timeZone: timezone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hourCycle: "h23",
-    });
-    const parts = formatter.formatToParts(date);
-    const values = Object.fromEntries(
-      parts
-        .filter((part) => part.type !== "literal")
-        .map((part) => [part.type, part.value])
-    );
-    const year = values.year;
-    const month = values.month;
-    const day = values.day;
-    const hour = Number(values.hour);
-    const minute = Number(values.minute);
-
-    if (!year || !month || !day || !Number.isFinite(hour) || !Number.isFinite(minute)) {
-      return null;
-    }
-
-    return {
-      date: `${year}-${month}-${day}`,
-      minutes: hour * 60 + minute,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function findDueReminderDate({
-  localTime,
-  timezone,
-  now,
-  lookbackMinutes,
-}: {
-  localTime: string | null;
-  timezone: string | null;
-  now: Date;
-  lookbackMinutes: number;
-}) {
-  if (!timezone) {
-    return null;
-  }
-
-  const reminderMinutes = parseLocalTimeMinutes(localTime);
-
-  if (reminderMinutes === null) {
-    return null;
-  }
-
-  const windowStart = new Date(now.getTime() - lookbackMinutes * 60 * 1000);
-  const startLocal = getLocalDateTimeParts(windowStart, timezone);
-  const nowLocal = getLocalDateTimeParts(now, timezone);
-
-  if (!startLocal || !nowLocal) {
-    return null;
-  }
-
-  if (startLocal.date === nowLocal.date) {
-    return reminderMinutes > startLocal.minutes && reminderMinutes <= nowLocal.minutes
-      ? nowLocal.date
-      : null;
-  }
-
-  if (reminderMinutes > startLocal.minutes) {
-    return startLocal.date;
-  }
-
-  if (reminderMinutes <= nowLocal.minutes) {
-    return nowLocal.date;
-  }
-
-  return null;
 }
 
 function isUniqueConstraintError(error: { code?: string; message?: string }) {
@@ -449,49 +338,38 @@ export async function GET(request: NextRequest) {
   const now = new Date();
   const admin = createAdminClient();
 
-  const { data, error } = await admin
-    .from("notification_reminder_slots")
-    .select("id, user_id, reminder_type, local_time, timezone")
-    .eq("enabled", true)
-    .not("local_time", "is", null)
-    .not("timezone", "is", null)
-    .order("sort_order", { ascending: true });
+  const windowStart = new Date(now.getTime() - lookbackMinutes * 60_000);
+  const due: DueReminder[] = [];
 
-  if (error) {
-    return NextResponse.json(
-      { error: `Unable to load reminder slots: ${error.message}` },
-      { status: 500 }
-    );
-  }
+  for (let offset = 0; ; offset += DUE_REMINDER_PAGE_SIZE) {
+    const { data, error } = await admin
+      .rpc("list_due_notification_reminders", {
+        p_window_start: windowStart.toISOString(),
+        p_now: now.toISOString(),
+      })
+      .select("reminder_slot_id, reminder_type, user_id, reminder_date, local_time, timezone")
+      .order("sort_order", { ascending: true })
+      .order("reminder_slot_id", { ascending: true })
+      .range(offset, offset + DUE_REMINDER_PAGE_SIZE - 1);
 
-  const slots = (data ?? []) as ReminderSlotRow[];
-  const due: DueReminder[] = slots.flatMap((slot) => {
-    const reminderDate = findDueReminderDate({
-      localTime: slot.local_time,
-      timezone: slot.timezone,
-      now,
-      lookbackMinutes,
-    });
-
-    if (!reminderDate || !slot.timezone || !slot.local_time) {
-      return [];
+    if (error) {
+      return NextResponse.json(
+        { error: `Unable to load due reminders: ${error.message}` },
+        { status: 500 }
+      );
     }
 
-    return [
-      {
-        reminder_slot_id: slot.id,
-        reminder_type: slot.reminder_type,
-        user_id: slot.user_id,
-        reminder_date: reminderDate,
-        local_time: slot.local_time.slice(0, 5),
-        timezone: slot.timezone,
-      },
-    ];
-  });
+    const page = (data ?? []) as DueReminder[];
+    due.push(...page);
+
+    if (page.length < DUE_REMINDER_PAGE_SIZE) {
+      break;
+    }
+  }
 
   if (dryRun) {
     console.log("Reminder due detection checked slots.", {
-      checkedCount: slots.length,
+      checkedCount: due.length,
       dueCount: due.length,
       lookbackMinutes,
       dryRun,
@@ -502,7 +380,7 @@ export async function GET(request: NextRequest) {
       detectionOnly: true,
       now: now.toISOString(),
       lookbackMinutes,
-      checkedCount: slots.length,
+      checkedCount: due.length,
       dueCount: due.length,
       sentCount: 0,
       skippedCount: 0,
@@ -549,7 +427,7 @@ export async function GET(request: NextRequest) {
   );
 
   console.log("Reminder cron processed due reminders.", {
-    checkedCount: slots.length,
+    checkedCount: due.length,
     dueCount: due.length,
     sentCount: results.filter((result) => result.status === "sent").length,
     skippedCount: results.filter((result) => result.status === "skipped").length,
@@ -562,7 +440,7 @@ export async function GET(request: NextRequest) {
     detectionOnly: false,
     now: now.toISOString(),
     lookbackMinutes,
-    checkedCount: slots.length,
+    checkedCount: due.length,
     dueCount: due.length,
     sentCount: results.filter((result) => result.status === "sent").length,
     skippedCount: results.filter((result) => result.status === "skipped").length,
