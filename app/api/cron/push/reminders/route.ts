@@ -347,7 +347,7 @@ export async function GET(request: NextRequest) {
         p_window_start: windowStart.toISOString(),
         p_now: now.toISOString(),
       })
-      .select("reminder_slot_id, reminder_type, user_id, reminder_date, local_time, timezone")
+      .select("reminder_slot_id, reminder_type, user_id, reminder_date, local_time, timezone, sort_order")
       .order("sort_order", { ascending: true })
       .order("reminder_slot_id", { ascending: true })
       .range(offset, offset + DUE_REMINDER_PAGE_SIZE - 1);
@@ -360,7 +360,9 @@ export async function GET(request: NextRequest) {
     }
 
     const page = (data ?? []) as DueReminder[];
-    due.push(...page);
+    for (const { reminder_slot_id, reminder_type, user_id, reminder_date, local_time, timezone } of page) {
+      due.push({ reminder_slot_id, reminder_type, user_id, reminder_date, local_time, timezone });
+    }
 
     if (page.length < DUE_REMINDER_PAGE_SIZE) {
       break;
